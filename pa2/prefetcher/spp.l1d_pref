@@ -1,24 +1,182 @@
 #include "cache.h"
 
+// Stage 1 of SPP: per-IP tracking plus a uniform-stride predictor.
+// Confidence is capped at 3,
+// Prefetch starts when same stride is observed twice consecutively
+#define SPP_IP_TRACKER_COUNT 64
+#define SPP_UNIFORM_PREFETCH_DEGREE 3
+#define SPP_UNIFORM_CONFIDENCE_MAX 3
 
-void CACHE::l1d_prefetcher_initialize() 
+class SPP_IP_TRACKER {
+public:
+    uint64_t ip;                 // Instruction pointer being tracked
+    uint64_t last_cl_addr;       // Most recent cache-line address for this IP
+    int64_t last_stride;         // Stride observed on its most recent distinct access
+    uint8_t confidence;          // Consecutive-match confidence for uniform stride
+    uint8_t lru;                 // 0 = most recently used; larger = older
+    bool valid;                  // Whether this slot contains a valid tracker
+
+    SPP_IP_TRACKER() {
+        ip = 0;
+        last_cl_addr = 0;
+        last_stride = 0;
+        confidence = 0;
+        lru = 0;
+        valid = false;
+    };
+};
+
+static SPP_IP_TRACKER spp_trackers[SPP_IP_TRACKER_COUNT];
+
+// Update the LRU ranks after an entry is accessed.
+static void spp_touch_tracker(int index, bool is_new_entry)
 {
+    const uint8_t old_lru = spp_trackers[index].lru;
+
+    for (int i = 0; i < SPP_IP_TRACKER_COUNT; i++) {
+        if (i == index || !spp_trackers[i].valid)
+            continue;
+
+        if (is_new_entry || spp_trackers[i].lru < old_lru) {
+            if (spp_trackers[i].lru < SPP_IP_TRACKER_COUNT - 1)
+                spp_trackers[i].lru++;
+        }
+    }
+
+    spp_trackers[index].lru = 0;
+}
+
+// Return the entry for this IP. If absent, allocate an invalid slot or
+// replace the least-recently-used slot and initialize it with this access.
+static int spp_get_or_allocate_tracker(uint64_t ip, uint64_t cl_addr, bool &is_new_entry)
+{
+    is_new_entry = false;
+    for (int i = 0; i < SPP_IP_TRACKER_COUNT; i++) {
+        if (spp_trackers[i].valid && spp_trackers[i].ip == ip) {
+            return i;
+        }
+    }
+
+    int index = -1;
+    for (int i = 0; i < SPP_IP_TRACKER_COUNT; i++) {
+        if (!spp_trackers[i].valid) {
+            index = i;
+            break;
+        }
+    }
+
+    if (index == -1) {
+        index = 0;
+        for (int i = 1; i < SPP_IP_TRACKER_COUNT; i++) {
+            if (spp_trackers[i].lru > spp_trackers[index].lru)
+                index = i;
+        }
+    }
+
+    spp_trackers[index] = SPP_IP_TRACKER();
+    is_new_entry = true;
+    spp_trackers[index].valid = true;
+    spp_trackers[index].ip = ip;
+    spp_trackers[index].last_cl_addr = cl_addr;
+    spp_touch_tracker(index, true);
+
+    return index;
+}
+
+void CACHE::l1d_prefetcher_initialize()
+{
+    for (int i = 0; i < SPP_IP_TRACKER_COUNT; i++)
+        spp_trackers[i] = SPP_IP_TRACKER();
+
     std::cout << "------------------------------------------------" << std::endl;
     std::cout << "        Stride Pattern Prefetcher (SPP)         " << std::endl;
+    std::cout << "        IP tracking + uniform stride            " << std::endl;
     std::cout << "------------------------------------------------" << std::endl;
 }
 
-void CACHE::l1d_prefetcher_operate(uint64_t addr, uint64_t ip, uint8_t cache_hit, uint8_t type, uint8_t critical_ip_flag)
+void CACHE::l1d_prefetcher_operate(uint64_t addr, uint64_t ip, uint8_t cache_hit,
+                                  uint8_t type, uint8_t critical_ip_flag)
 {
-   
+    // Train only on demand loads. 
+    if (type != LOAD)
+        return;
+
+    const uint64_t cl_addr = addr >> LOG2_BLOCK_SIZE;
+    bool is_new_entry = false;
+    const int index = spp_get_or_allocate_tracker(ip, cl_addr, is_new_entry);
+
+    // The first access initializes the entry. Starting with the next access,
+    // we can calculate a stride from the saved address.
+    if (is_new_entry)
+        return;
+
+    int64_t stride;
+    if (cl_addr >= spp_trackers[index].last_cl_addr)
+        stride = static_cast<int64_t>(cl_addr - spp_trackers[index].last_cl_addr);
+    else
+        stride = -static_cast<int64_t>(spp_trackers[index].last_cl_addr - cl_addr);
+
+    // Repeated access to the same cache line does not train a non-zero stride.
+    if (stride == 0) {
+        spp_touch_tracker(index, false);
+        return;
+    }
+
+    if (stride == spp_trackers[index].last_stride) {
+        if (spp_trackers[index].confidence < SPP_UNIFORM_CONFIDENCE_MAX)
+            spp_trackers[index].confidence++;
+    } else {
+        spp_trackers[index].confidence = 1;
+    }
+
+    // Stage 1: prefetch only when a non-zero constant stride has repeated.
+    // The SPP signature table will later decide when a repeating non-uniform
+    // sequence should replace this uniform-stride prediction.
+    if (spp_trackers[index].confidence >= 2) {
+        for (int degree = 1; degree <= SPP_UNIFORM_PREFETCH_DEGREE; degree++) {
+            const int64_t target_cl_signed = static_cast<int64_t>(cl_addr) + stride * degree;
+            if (target_cl_signed < 0)
+                break;
+
+            const uint64_t pf_address = static_cast<uint64_t>(target_cl_signed) << LOG2_BLOCK_SIZE;
+
+            // Do not prefetch past the 4 KiB OS page containing this access.
+            if ((pf_address >> LOG2_PAGE_SIZE) != (addr >> LOG2_PAGE_SIZE))
+                break;
+
+            // Use L1D when MSHRs are less than half full; otherwise fill L2.
+            if (MSHR.occupancy < (MSHR.SIZE >> 1))
+                prefetch_line(ip, addr, pf_address, FILL_L1, 0);
+            else
+                prefetch_line(ip, addr, pf_address, FILL_L2, 0);
+        }
+    }
+
+    spp_trackers[index].last_cl_addr = cl_addr;
+    spp_trackers[index].last_stride = stride;
+    spp_touch_tracker(index, false);
 }
 
-void CACHE::l1d_prefetcher_cache_fill(uint64_t v_addr, uint64_t addr, uint32_t set, uint32_t way, uint8_t prefetch, uint64_t v_evicted_addr, uint64_t evicted_addr, uint32_t metadata_in)
+void CACHE::l1d_prefetcher_cache_fill(uint64_t v_addr, uint64_t addr, uint32_t set,
+                                     uint32_t way, uint8_t prefetch,
+                                     uint64_t v_evicted_addr, uint64_t evicted_addr,
+                                     uint32_t metadata_in)
 {
-	return; //metadata_in;
+    // Accuracy accounting will be added after we confirm the available stats
+    // and usefulness semantics in this ChampSim version.
+    (void)v_addr;
+    (void)addr;
+    (void)set;
+    (void)way;
+    (void)prefetch;
+    (void)v_evicted_addr;
+    (void)evicted_addr;
+    (void)metadata_in;
 }
 
 void CACHE::l1d_prefetcher_final_stats()
 {
-
+    std::cout << "CPU " << cpu << " SPP stage 1 final stats" << std::endl;
+    std::cout << "IP tracker entries: " << SPP_IP_TRACKER_COUNT << std::endl;
+    std::cout << "Uniform prefetch degree: " << SPP_UNIFORM_PREFETCH_DEGREE << std::endl;
 }
