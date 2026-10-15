@@ -2,7 +2,7 @@
 
 /****** MY VARIABLES START ******/
 #define maxRRPV 3
-#define numSRRIP 12 // 0 to numSRRIP-1 follow SRRIP policy
+#define numSRRIP 32 // 0 to numSRRIP-1 follow SRRIP policy
 // #define numIRRIP 12 // numSRRIP to numIRRIP-1 follow IRRIP policy
 #define threshold 0.25
 
@@ -146,8 +146,12 @@ void CACHE::l2c_update_replacement_state(uint32_t cpu, uint32_t set, uint32_t wa
     }
     if (hit)
         l2_rrpv[set][way] = 0;
-    else
-        l2_rrpv[set][way] = maxRRPV-1;  //insert with RRPV2
+    else if (block[set][way].instruction==1){
+        l2_rrpv[set][way] = maxRRPV-1;  //insert with RRPV 2
+    }
+    else {        
+        l2_rrpv[set][way] = maxRRPV;  //insert with RRPV 3
+    }
 }
 
 // use this function to print out your own stats at the end of simulation

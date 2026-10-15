@@ -76,7 +76,7 @@ void CACHE::l2c_update_replacement_state(uint32_t cpu, uint32_t set, uint32_t wa
     if (hit)
         l2_rrpv[set][way] = 0;
     else if (block[set][way].instruction==1){
-        l2_rrpv[set][way] = maxRRPV-2;  //insert with RRPV 1
+        l2_rrpv[set][way] = maxRRPV-1;  //insert with RRPV 1
     }
     else {        
         l2_rrpv[set][way] = maxRRPV-1;  //insert with RRPV 2
