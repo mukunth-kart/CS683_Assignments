@@ -42,7 +42,7 @@ uint32_t CACHE::l2c_find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set, c
                 if(block[set][i].instruction) continue;
                 if (l2_rrpv[set][i] == maxRRPV)
                     return i;
-            }
+            }          
 
             //if not found
             // look for the maxRRPV line in instruction
@@ -64,6 +64,12 @@ uint32_t CACHE::l2c_find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set, c
         // look for the maxRRPV line
         while (1)
         {
+            for (int i=0; i<L2C_WAY; i++)
+            {
+                if(block[set][i].prefetch==1 && l2_rrpv[set][i] == maxRRPV)
+                    return i;
+            }  
+
             for (int i=0; i<L2C_WAY; i++)
                 if (l2_rrpv[set][i] == maxRRPV)
                     return i;
@@ -144,10 +150,17 @@ void CACHE::l2c_update_replacement_state(uint32_t cpu, uint32_t set, uint32_t wa
         double val = (double)(instr_access + instr_miss)/(double)(total_access + total_miss);
         irrip_policy = (val > threshold);
     }
-    if (hit)
-        l2_rrpv[set][way] = 0;
+    if (hit){
+        if(block[set][way].prefetch == 1){
+            l2_rrpv[set][way] = maxRRPV;  //make RRPV max assuming it wont be used again
+        }
+        else l2_rrpv[set][way] = 0;
+    }
     else if (block[set][way].instruction==1){
         l2_rrpv[set][way] = maxRRPV-1;  //insert with RRPV 2
+    } 
+    else if(block[set][way].prefetch == 1){
+        l2_rrpv[set][way] = maxRRPV-2;  //insert with RRPV 1
     }
     else {        
         l2_rrpv[set][way] = maxRRPV;  //insert with RRPV 3

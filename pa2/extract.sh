@@ -18,7 +18,7 @@ for cmd in "${commands[@]}"; do
     echo "=================================================="
     output=$(eval "$cmd" 2>&1)
 
-    echo "$output" | grep -E "CPU 0 cumulative IPC:|L2C.*MPKI:|^(MPKI:)"
+    echo "$output" | grep -E "CPU 0 cumulative IPC:|L2C.*MPKI:|^(MPKI:)|L1D"
     
     echo -e "\n"
 done
