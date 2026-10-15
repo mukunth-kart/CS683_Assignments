@@ -1,185 +1,415 @@
 #include "cache.h"
 
-// per-IP tracking, uniform-stride detection, and a signature
-// table for learned non-uniform stride sequences.
-// Uniform takes priority after 4 consecutive equal strides
-// pattern table has 256 signature to next prediction mappings
-#define SPP_IP_TRACKER_COUNT 64
-#define SPP_PATTERN_TABLE_SIZE 256
-#define SPP_PATTERN_HISTORY_LENGTH 4
-#define SPP_PREFETCH_DEGREE 3
+// ============================================================================
+// SPP Stage 3: added accurate L1D-usefulness tracking + adaptive prefetch degree + diagnostics
+//
+// Final structure:
+//   * 512-entry per-IP table
+//   * 3-stride, 5-bits each in signature
+//   * 4096-entry pattern table (3-bit signature tag, next stride, confidence)
+//   * 256-entry recent-prefetch filter (partial block tag + state)
+//   * degree starts at 4 and adapts between 1 and 16
+//   * every 32 resolved L1D prefetch outcomes, degree changes by one:
+//       accuracy > 60%: degree + 1
+//       accuracy < 40%: degree - 1
+//       otherwise:      retain degree
+//
+// Diagnostics integrated here:
+//   * a valid bit prevents an unallocated entry matching IP tag 0
+//   * arithmetic for signed stride predictions is overflow-safe
+//   * a prefetched line is useful only when a demand access hits in L1D
+//   * only a prefetch request that we tracked and that actually fills L1D
+//     contributes to the L1D-issued statistic
+//   * controller windows count RESOLVED filled-prefetch outcomes (useful hit
+//     or not-useful/evicted/forgotten), preventing useful events from drifting
+//     into a later window after the window denominator has reset
+//   * diagnostic counters report degree usage, request generation, accuracy
+//     windows, degree decisions, and recent windows
+//
+// ============================================================================
 
-// Require four consecutive equal strides for the uniform predictor. This is
-// intentionally conservative to not mistake up to 3 equal strides in a sequence as uniform
-#define SPP_UNIFORM_CONFIDENCE_MAX 4
-#define SPP_UNIFORM_CONFIDENCE_THRESHOLD 4
-#define SPP_PATTERN_CONFIDENCE_MAX 3
-#define SPP_PATTERN_CONFIDENCE_THRESHOLD 2
+// ---------------- IP tracker table ----------------
+#define SPP_IP_TRACKER_COUNT 512
+#define SPP_IP_TAG_BITS 16
+#define SPP_IP_TAG_MASK ((1ULL << SPP_IP_TAG_BITS) - 1)
+#define SPP_LAST_ADDR_BITS 16
+#define SPP_LAST_ADDR_MASK ((1ULL << SPP_LAST_ADDR_BITS) - 1)
+#define SPP_STRIDE_MAX 63
+#define SPP_STRIDE_FAR (-64)
+
+// ---------------- confidence and signature ----------------
+#define SPP_CONF_MAX 3
+#define SPP_CONF_THRESHOLD 2
+#define SPP_UNIFORM_MISS_PENALTY 1
+#define SPP_PATTERN_MISS_PENALTY 1
+#define SPP_SIG_LENGTH 3
+#define SPP_SIG_STRIDE_BITS 5
+#define SPP_SIG_BITS (SPP_SIG_LENGTH * SPP_SIG_STRIDE_BITS)
+#define SPP_SIG_MASK ((1U << SPP_SIG_BITS) - 1U)
+#define SPP_SIG_STRIDE_MASK ((1U << SPP_SIG_STRIDE_BITS) - 1U)
+
+// ---------------- pattern table ----------------
+#define SPP_PT_INDEX_BITS 12
+#define SPP_PT_ENTRIES (1U << SPP_PT_INDEX_BITS)
+#define SPP_PT_INDEX_MASK (SPP_PT_ENTRIES - 1U)
+
+// ---------------- prefetch filter ----------------
+#define SPP_PF_FILTER_BITS 8
+#define SPP_PF_FILTER_SIZE (1U << SPP_PF_FILTER_BITS)
+#define SPP_PF_TAG_BITS 12
+#define SPP_PF_TAG_MASK ((1ULL << SPP_PF_TAG_BITS) - 1ULL)
+#define SPP_PF_INVALID 0
+#define SPP_PF_REQUESTED 1
+#define SPP_PF_FILLED 2
+#define SPP_PF_REQUESTED_L2 3
+
+// ---------------- degree throttling ----------------
+#define SPP_INITIAL_DEGREE 4
+#define SPP_MIN_DEGREE 1
+#define SPP_MAX_DEGREE 16
+#define SPP_ACC_WINDOW 32
+#define SPP_ACC_UP 60.0
+#define SPP_ACC_DOWN 40.0
+#define SPP_MAX_RECORDED_WINDOWS 4096
 
 class SPP_IP_TRACKER {
 public:
-    uint64_t ip;
-    uint64_t last_cl_addr;
-    int64_t last_stride;
-    int64_t stride_history[SPP_PATTERN_HISTORY_LENGTH]; // oldest -> newest
-    uint8_t history_count;
-    uint8_t uniform_confidence;
-    uint8_t lru;  // 0 = most recently used; larger = older
+    uint64_t ip_tag;
+    uint64_t last_cl_addr;       // last cache line address in the IP
+    int64_t last_stride;         // most recent stride
+    uint8_t confidence;          // 2-bit saturating confidence
+    uint16_t signature;          // SPP_SIG_BITS bits
+    uint8_t num_strides;         // saturates at SPP_SIG_LENGTH
+    uint16_t lru;                // 0=MRU, larger=older; needs 9 logical bits
     bool valid;
 
     SPP_IP_TRACKER()
-        : ip(0), last_cl_addr(0), last_stride(0), history_count(0),
-          uniform_confidence(0), lru(0), valid(false)
-    {
-        for (int i = 0; i < SPP_PATTERN_HISTORY_LENGTH; i++)
-            stride_history[i] = 0;
-    }
+        : ip_tag(0), last_cl_addr(0), last_stride(0), confidence(0),
+          signature(0), num_strides(0), lru(0), valid(false) {}
 };
 
 class SPP_PATTERN_ENTRY {
 public:
-    uint32_t signature; // tag: detects collisions in the direct-mapped table
-    int64_t next_stride;
-    uint8_t confidence;
-    bool valid;
+    uint8_t tag;                 // upper 3 bits of the 15-bit signature
+    int64_t next_stride;         // logically signed 7-bit stride
+    uint8_t confidence;          // 2-bit saturating confidence
 
-    SPP_PATTERN_ENTRY()
-        : signature(0), next_stride(0), confidence(0), valid(false)
-    {
-    }
+    SPP_PATTERN_ENTRY() : tag(0), next_stride(0), confidence(0) {}
 };
 
 static SPP_IP_TRACKER spp_trackers[SPP_IP_TRACKER_COUNT];
-static SPP_PATTERN_ENTRY spp_pattern_table[SPP_PATTERN_TABLE_SIZE];
+static SPP_PATTERN_ENTRY spp_pattern_table[SPP_PT_ENTRIES];
+static uint64_t spp_pf_filter_tag[SPP_PF_FILTER_SIZE];
+static uint8_t spp_pf_filter_state[SPP_PF_FILTER_SIZE];
+
+// ROI controller state. A filled prefetch is resolved when the demand load
+// hits it, the line is evicted, or its direct-mapped tracking slot is replaced.
+static uint8_t spp_degree = SPP_INITIAL_DEGREE;
+static uint32_t spp_window_resolved = 0;
+static uint32_t spp_window_useful = 0;
+static bool spp_roi_stats_started = false;
+
+// ROI summary counters.
+static uint64_t spp_stat_requested = 0;  // prefetch_line accepted by PQ
+static uint64_t spp_stat_issued = 0;     // tracked prefetches that filled L1D
+static uint64_t spp_stat_useful = 0;     // filled prefetches used by demand L1D hits
+static uint64_t spp_stat_uniform_pf = 0;
+static uint64_t spp_stat_pattern_pf = 0;
+static uint64_t spp_stat_degree_windows[SPP_MAX_DEGREE + 1] = {};
+static uint64_t spp_stat_load_callbacks_by_degree[SPP_MAX_DEGREE + 1] = {};
+static uint64_t spp_stat_accepted_by_degree[SPP_MAX_DEGREE + 1] = {};
+static uint64_t spp_stat_degree_adjustments = 0;
+
+// Window diagnostics. The arrays retain only the first 4096 completed windows;
+// aggregate counters continue for all windows.
+static uint64_t spp_completed_windows = 0;
+static uint64_t spp_windows_below_down = 0;
+static uint64_t spp_windows_between = 0;
+static uint64_t spp_windows_above_up = 0;
+static double spp_window_accuracy_sum = 0.0;
+static double spp_min_window_accuracy = 100.0;
+static double spp_max_window_accuracy = 0.0;
+static double spp_last_window_accuracy = 0.0;
+static double spp_window_accuracy_history[SPP_MAX_RECORDED_WINDOWS] = {};
+static uint8_t spp_window_degree_history[SPP_MAX_RECORDED_WINDOWS] = {};
+
+// Predictor diagnostics (measured ROI only).
 static uint64_t spp_pattern_training_events = 0;
 static uint64_t spp_pattern_prediction_hits = 0;
 static uint64_t spp_pattern_prefetches_issued = 0;
 static uint64_t spp_uniform_prefetches_issued = 0;
 
-// Use a deterministic 32-bit hash of the ordered stride history. Identical
-// four-stride histories produce identical signatures, including negative
-// strides. The signature is a compact key, not a lossless encoding.
-static uint32_t spp_compute_signature(const int64_t *history, uint8_t count)
+// ---------------- helper functions ----------------
+static int64_t spp_clamp_stride(int64_t stride)
 {
-    uint32_t signature = 2166136261u; // FNV-style starting value
-
-    for (uint8_t i = 0; i < count; i++) {
-        const uint64_t stride_bits = static_cast<uint64_t>(history[i]);
-        signature ^= static_cast<uint32_t>(stride_bits);
-        signature *= 16777619u;
-        signature ^= static_cast<uint32_t>(stride_bits >> 32);
-        signature *= 16777619u;
-    }
-
-    signature ^= count;
-    signature *= 16777619u;
-    return signature;
+    if (stride > SPP_STRIDE_MAX || stride < -SPP_STRIDE_MAX)
+        return SPP_STRIDE_FAR;
+    return stride;
 }
 
-static void spp_append_history(int64_t *history, uint8_t &count, int64_t stride)
+static void spp_train_stride(int64_t &stored_stride, uint8_t &confidence,
+                             int64_t new_stride, uint8_t penalty)
 {
-    if (count < SPP_PATTERN_HISTORY_LENGTH) {
-        history[count] = stride;
-        count++;
-        return;
-    }
-
-    for (int i = 0; i < SPP_PATTERN_HISTORY_LENGTH - 1; i++)
-        history[i] = history[i + 1];
-    history[SPP_PATTERN_HISTORY_LENGTH - 1] = stride;
-}
-
-static void spp_append_tracker_history(SPP_IP_TRACKER &tracker, int64_t stride)
-{
-    spp_append_history(tracker.stride_history, tracker.history_count, stride);
-}
-
-// Learn: signature(previous four strides) -> newly observed stride.
-static void spp_train_pattern(const SPP_IP_TRACKER &tracker, int64_t observed_stride)
-{
-    if (tracker.history_count < SPP_PATTERN_HISTORY_LENGTH)
-        return;
-
-    const uint32_t signature = spp_compute_signature(
-        tracker.stride_history, tracker.history_count);
-    const uint32_t index = signature & (SPP_PATTERN_TABLE_SIZE - 1);
-    SPP_PATTERN_ENTRY &entry = spp_pattern_table[index];
-
-    if (!entry.valid || entry.signature != signature) {
-        // Empty entry or hash-index collision: start training this signature.
-        entry.signature = signature;
-        entry.next_stride = observed_stride;
-        entry.confidence = 1;
-        entry.valid = true;
-    } else if (entry.next_stride == observed_stride) {
-        if (entry.confidence < SPP_PATTERN_CONFIDENCE_MAX)
-            entry.confidence++;
+    if (new_stride == stored_stride) {
+        if (confidence < SPP_CONF_MAX)
+            confidence++;
     } else {
-        // The same signature predicted differently than what was observed.
-        entry.next_stride = observed_stride;
-        entry.confidence = 1;
-    }
+        if (confidence > penalty)
+            confidence = static_cast<uint8_t>(confidence - penalty);
+        else
+            confidence = 0;
 
-    spp_pattern_training_events++;
+        if (confidence == 0) {
+            stored_stride = new_stride;
+            confidence = 1;
+        }
+    }
 }
 
-static bool spp_lookup_pattern(uint32_t signature, int64_t &predicted_stride)
+static uint16_t spp_update_signature(uint16_t sig, int64_t stride)
 {
-    const uint32_t index = signature & (SPP_PATTERN_TABLE_SIZE - 1);
-    const SPP_PATTERN_ENTRY &entry = spp_pattern_table[index];
+    return static_cast<uint16_t>(
+        ((static_cast<uint32_t>(sig) << SPP_SIG_STRIDE_BITS) |
+         (static_cast<uint32_t>(stride) & SPP_SIG_STRIDE_MASK)) & SPP_SIG_MASK);
+}
 
-    if (!entry.valid || entry.signature != signature ||
-        entry.confidence < SPP_PATTERN_CONFIDENCE_THRESHOLD)
-        return false;
+static uint32_t spp_pt_index(uint16_t sig)
+{
+    return (static_cast<uint32_t>(sig) ^ (static_cast<uint32_t>(sig) >> SPP_PT_INDEX_BITS))
+           & SPP_PT_INDEX_MASK;
+}
 
-    predicted_stride = entry.next_stride;
-    return true;
+static uint8_t spp_pt_tag(uint16_t sig)
+{
+    return static_cast<uint8_t>(static_cast<uint32_t>(sig) >> SPP_PT_INDEX_BITS);
+}
+
+static void spp_train_pattern(uint16_t sig, int64_t new_stride)
+{
+    SPP_PATTERN_ENTRY &entry = spp_pattern_table[spp_pt_index(sig)];
+    const uint8_t tag = spp_pt_tag(sig);
+
+    if (entry.tag == tag) {
+        spp_train_stride(entry.next_stride, entry.confidence,
+                         new_stride, SPP_PATTERN_MISS_PENALTY);
+    } else {
+        // Pattern-table collision: decay the old owner, take over at zero.
+        if (entry.confidence > 0)
+            entry.confidence--;
+        if (entry.confidence == 0) {
+            entry.tag = tag;
+            entry.next_stride = new_stride;
+            entry.confidence = 1;
+        }
+    }
+
+    if (spp_roi_stats_started)
+        spp_pattern_training_events++;
+}
+
+static bool spp_predict(uint16_t sig, int64_t &predicted_stride)
+{
+    const SPP_PATTERN_ENTRY &entry = spp_pattern_table[spp_pt_index(sig)];
+    if (entry.tag == spp_pt_tag(sig) && entry.confidence >= SPP_CONF_THRESHOLD) {
+        predicted_stride = entry.next_stride;
+        return true;
+    }
+    return false;
 }
 
 static bool spp_add_stride(uint64_t base_cl_addr, int64_t stride,
                            uint64_t &target_cl_addr)
 {
     if (stride >= 0) {
-        const uint64_t positive_stride = static_cast<uint64_t>(stride);
-        if (base_cl_addr > UINT64_MAX - positive_stride)
+        const uint64_t amount = static_cast<uint64_t>(stride);
+        if (base_cl_addr > UINT64_MAX - amount)
             return false;
-        target_cl_addr = base_cl_addr + positive_stride;
+        target_cl_addr = base_cl_addr + amount;
     } else {
         // Avoid negating INT64_MIN directly.
-        const uint64_t magnitude = static_cast<uint64_t>(-(stride + 1)) + 1;
-        if (base_cl_addr < magnitude)
+        const uint64_t amount = static_cast<uint64_t>(-(stride + 1)) + 1ULL;
+        if (base_cl_addr < amount)
             return false;
-        target_cl_addr = base_cl_addr - magnitude;
+        target_cl_addr = base_cl_addr - amount;
     }
-
     return target_cl_addr <= (UINT64_MAX >> LOG2_BLOCK_SIZE);
 }
 
-// Update LRU ranks after an entry is accessed.
-static void spp_touch_tracker(int index, bool is_new_entry)
+static uint32_t spp_pf_slot(uint64_t cl_addr)
 {
-    const uint8_t old_lru = spp_trackers[index].lru;
+    return static_cast<uint32_t>(cl_addr & (SPP_PF_FILTER_SIZE - 1U));
+}
 
+static uint64_t spp_pf_tag(uint64_t cl_addr)
+{
+    return (cl_addr >> SPP_PF_FILTER_BITS) & SPP_PF_TAG_MASK;
+}
+
+static int spp_find_pf_filter(uint64_t cl_addr)
+{
+    const uint32_t slot = spp_pf_slot(cl_addr);
+    if (spp_pf_filter_state[slot] != SPP_PF_INVALID &&
+        spp_pf_filter_tag[slot] == spp_pf_tag(cl_addr))
+        return static_cast<int>(slot);
+    return -1;
+}
+
+static void spp_update_degree();
+
+// Resolve a single filled L1D prefetch outcome. This avoids counting the same
+// filled line as useful twice and avoids mixing late feedback into a later
+// window after a window has already reset its denominator.
+static void spp_resolve_filled_prefetch(bool useful)
+{
+    if (!spp_roi_stats_started)
+        return;
+
+    if (useful) {
+        spp_stat_useful++;
+        spp_window_useful++;
+    }
+    spp_window_resolved++;
+    spp_update_degree();
+}
+
+// Add/update a partial-tag filter entry. If a FILLED entry is displaced by a
+// direct-map collision, resolve it conservatively as not useful.
+static void spp_add_pf_filter(uint64_t cl_addr, uint8_t state)
+{
+    const uint32_t slot = spp_pf_slot(cl_addr);
+    const uint64_t tag = spp_pf_tag(cl_addr);
+
+    if (spp_pf_filter_state[slot] == SPP_PF_FILLED &&
+        spp_pf_filter_tag[slot] != tag)
+        spp_resolve_filled_prefetch(false);
+
+    spp_pf_filter_tag[slot] = tag;
+    spp_pf_filter_state[slot] = state;
+}
+
+// Apply accuracy throttling after every SPP_ACC_WINDOW resolved L1D-prefetch
+// outcomes. Accuracy is useful / resolved filled prefetches, in percent.
+static void spp_update_degree()
+{
+    if (spp_window_resolved < SPP_ACC_WINDOW)
+        return;
+
+    double accuracy = 100.0 * static_cast<double>(spp_window_useful) /
+                      static_cast<double>(spp_window_resolved);
+    if (accuracy > 100.0)
+        accuracy = 100.0; // defensive invariant guard
+
+    const uint8_t old_degree = spp_degree;
+    if (accuracy > SPP_ACC_UP && spp_degree < SPP_MAX_DEGREE)
+        spp_degree++;
+    else if (accuracy < SPP_ACC_DOWN && spp_degree > SPP_MIN_DEGREE)
+        spp_degree--;
+
+    if (spp_degree != old_degree)
+        spp_stat_degree_adjustments++;
+    spp_stat_degree_windows[spp_degree]++;
+
+    if (spp_completed_windows < SPP_MAX_RECORDED_WINDOWS) {
+        spp_window_accuracy_history[spp_completed_windows] = accuracy;
+        spp_window_degree_history[spp_completed_windows] = spp_degree;
+    }
+    spp_completed_windows++;
+    spp_window_accuracy_sum += accuracy;
+    if (accuracy < spp_min_window_accuracy)
+        spp_min_window_accuracy = accuracy;
+    if (accuracy > spp_max_window_accuracy)
+        spp_max_window_accuracy = accuracy;
+    spp_last_window_accuracy = accuracy;
+
+    if (accuracy < SPP_ACC_DOWN)
+        spp_windows_below_down++;
+    else if (accuracy > SPP_ACC_UP)
+        spp_windows_above_up++;
+    else
+        spp_windows_between++;
+
+    spp_window_resolved = 0;
+    spp_window_useful = 0;
+}
+
+// Mark one old filter entry invalid. A FILLED entry that disappears before a
+// demand hit is not useful and resolves as a miss in the accuracy controller.
+static void spp_invalidate_filter_slot(uint32_t slot, bool count_not_useful)
+{
+    if (slot >= SPP_PF_FILTER_SIZE)
+        return;
+    if (spp_pf_filter_state[slot] == SPP_PF_FILLED && count_not_useful)
+        spp_resolve_filled_prefetch(false);
+    spp_pf_filter_state[slot] = SPP_PF_INVALID;
+}
+
+// Reset measurement-only counters at the warm-up/ROI boundary. Keep learned
+// IP and pattern state, but clear filter entries from warm-up to prevent their
+// outcomes being attributed to the measured interval.
+static void spp_reset_roi_stats()
+{
+    spp_stat_requested = 0;
+    spp_stat_issued = 0;
+    spp_stat_useful = 0;
+    spp_stat_uniform_pf = 0;
+    spp_stat_pattern_pf = 0;
+    spp_pattern_training_events = 0;
+    spp_pattern_prediction_hits = 0;
+    spp_pattern_prefetches_issued = 0;
+    spp_uniform_prefetches_issued = 0;
+    spp_stat_degree_adjustments = 0;
+
+    for (int i = 0; i <= SPP_MAX_DEGREE; i++) {
+        spp_stat_degree_windows[i] = 0;
+        spp_stat_load_callbacks_by_degree[i] = 0;
+        spp_stat_accepted_by_degree[i] = 0;
+    }
+
+    spp_window_resolved = 0;
+    spp_window_useful = 0;
+    spp_completed_windows = 0;
+    spp_windows_below_down = 0;
+    spp_windows_between = 0;
+    spp_windows_above_up = 0;
+    spp_window_accuracy_sum = 0.0;
+    spp_min_window_accuracy = 100.0;
+    spp_max_window_accuracy = 0.0;
+    spp_last_window_accuracy = 0.0;
+    for (int i = 0; i < SPP_MAX_RECORDED_WINDOWS; i++) {
+        spp_window_accuracy_history[i] = 0.0;
+        spp_window_degree_history[i] = 0;
+    }
+
+    for (uint32_t i = 0; i < SPP_PF_FILTER_SIZE; i++)
+        spp_pf_filter_state[i] = SPP_PF_INVALID;
+
+    spp_degree = SPP_INITIAL_DEGREE;
+    spp_roi_stats_started = true;
+}
+
+// Update one tracked IP's LRU age.
+static void spp_touch_tracker(int index, bool new_entry)
+{
+    const uint16_t old_age = spp_trackers[index].lru;
     for (int i = 0; i < SPP_IP_TRACKER_COUNT; i++) {
         if (i == index || !spp_trackers[i].valid)
             continue;
-
-        if (is_new_entry || spp_trackers[i].lru < old_lru) {
+        if (new_entry || spp_trackers[i].lru < old_age) {
             if (spp_trackers[i].lru < SPP_IP_TRACKER_COUNT - 1)
                 spp_trackers[i].lru++;
         }
     }
-
     spp_trackers[index].lru = 0;
 }
 
-static int spp_get_or_allocate_tracker(uint64_t ip, uint64_t cl_addr,
-                                       bool &is_new_entry)
+static int spp_find_or_allocate_tracker(uint64_t ip_tag, uint64_t short_addr,
+                                        bool &new_entry)
 {
-    is_new_entry = false;
     for (int i = 0; i < SPP_IP_TRACKER_COUNT; i++) {
-        if (spp_trackers[i].valid && spp_trackers[i].ip == ip)
+        if (spp_trackers[i].valid && spp_trackers[i].ip_tag == ip_tag) {
+            new_entry = false;
             return i;
+        }
     }
 
     int index = -1;
@@ -189,8 +419,7 @@ static int spp_get_or_allocate_tracker(uint64_t ip, uint64_t cl_addr,
             break;
         }
     }
-
-    if (index == -1) {
+    if (index < 0) {
         index = 0;
         for (int i = 1; i < SPP_IP_TRACKER_COUNT; i++) {
             if (spp_trackers[i].lru > spp_trackers[index].lru)
@@ -199,170 +428,311 @@ static int spp_get_or_allocate_tracker(uint64_t ip, uint64_t cl_addr,
     }
 
     spp_trackers[index] = SPP_IP_TRACKER();
-    is_new_entry = true;
     spp_trackers[index].valid = true;
-    spp_trackers[index].ip = ip;
-    spp_trackers[index].last_cl_addr = cl_addr;
+    spp_trackers[index].ip_tag = ip_tag;
+    spp_trackers[index].last_cl_addr = short_addr;
+    new_entry = true;
     spp_touch_tracker(index, true);
     return index;
 }
 
-// Issue one predicted line only if it stays in the same 4 KiB page as the
-// triggering demand access. Addresses passed to prefetch_line are byte addrs.
-static bool spp_issue_one_prefetch(CACHE *cache, uint64_t ip, uint64_t addr,
-                                   uint64_t target_cl_addr)
+// Issue one predicted line, respecting the OS page boundary and the duplicate
+// prefetch filter. Return true only when prefetch_line accepted the request.
+static bool spp_issue(CACHE *cache, uint64_t ip, uint64_t addr,
+                      uint64_t pf_cl_addr, uint8_t degree_at_generation)
 {
-    const uint64_t pf_address = target_cl_addr << LOG2_BLOCK_SIZE;
+    const uint64_t pf_address = pf_cl_addr << LOG2_BLOCK_SIZE;
+
     if ((pf_address >> LOG2_PAGE_SIZE) != (addr >> LOG2_PAGE_SIZE))
         return false;
+    if (spp_find_pf_filter(pf_cl_addr) != -1)
+        return false;
 
-    if (cache->MSHR.occupancy < (cache->MSHR.SIZE >> 1))
-        cache->prefetch_line(ip, addr, pf_address, FILL_L1, 0);
-    else
-        cache->prefetch_line(ip, addr, pf_address, FILL_L2, 0);
+    const bool to_l1 = (cache->MSHR.occupancy < (cache->MSHR.SIZE >> 1));
+    const int sent = to_l1
+        ? cache->prefetch_line(ip, addr, pf_address, FILL_L1, 0)
+        : cache->prefetch_line(ip, addr, pf_address, FILL_L2, 0);
 
+    if (sent <= 0)
+        return false;
+
+    spp_add_pf_filter(pf_cl_addr, to_l1 ? SPP_PF_REQUESTED : SPP_PF_REQUESTED_L2);
+    if (spp_roi_stats_started) {
+        spp_stat_requested++;
+        if (degree_at_generation <= SPP_MAX_DEGREE)
+            spp_stat_accepted_by_degree[degree_at_generation]++;
+    }
     return true;
 }
+
+// ============================================================================
+// ChampSim hooks
+// ============================================================================
 
 void CACHE::l1d_prefetcher_initialize()
 {
     for (int i = 0; i < SPP_IP_TRACKER_COUNT; i++)
         spp_trackers[i] = SPP_IP_TRACKER();
-    for (int i = 0; i < SPP_PATTERN_TABLE_SIZE; i++)
+    for (uint32_t i = 0; i < SPP_PT_ENTRIES; i++)
         spp_pattern_table[i] = SPP_PATTERN_ENTRY();
+    for (uint32_t i = 0; i < SPP_PF_FILTER_SIZE; i++) {
+        spp_pf_filter_tag[i] = 0;
+        spp_pf_filter_state[i] = SPP_PF_INVALID;
+    }
 
-    spp_pattern_training_events = 0;
-    spp_pattern_prediction_hits = 0;
-    spp_pattern_prefetches_issued = 0;
-    spp_uniform_prefetches_issued = 0;
+    spp_degree = SPP_INITIAL_DEGREE;
+    spp_window_resolved = 0;
+    spp_window_useful = 0;
+    spp_roi_stats_started = false;
+    spp_reset_roi_stats();
+    // initialize() occurs before warm-up, so re-arm the ROI reset for the real
+    // warm-up boundary while retaining the initialized predictor state.
+    spp_roi_stats_started = false;
 
     std::cout << "------------------------------------------------" << std::endl;
     std::cout << "        Stride Pattern Prefetcher (SPP)         " << std::endl;
-    std::cout << "        signature-based prediction              " << std::endl;
+    std::cout << "        512-entry tracker + adaptive degree    " << std::endl;
     std::cout << "------------------------------------------------" << std::endl;
 }
 
 void CACHE::l1d_prefetcher_operate(uint64_t addr, uint64_t ip, uint8_t cache_hit,
                                   uint8_t type, uint8_t critical_ip_flag)
 {
-    (void)cache_hit;
     (void)critical_ip_flag;
 
-    // Train only from demand loads; don't let our own prefetches train SPP.
+    // Measurement starts only after ChampSim warm-up. Learning continues during
+    // warm-up, but controller feedback and output counters are reset at ROI start.
+    if (warmup_complete[cpu] && !spp_roi_stats_started)
+        spp_reset_roi_stats();
+
     if (type != LOAD)
         return;
 
+    if (warmup_complete[cpu] && spp_degree <= SPP_MAX_DEGREE)
+        spp_stat_load_callbacks_by_degree[spp_degree]++;
+
     const uint64_t cl_addr = addr >> LOG2_BLOCK_SIZE;
-    bool is_new_entry = false;
-    const int index = spp_get_or_allocate_tracker(ip, cl_addr, is_new_entry);
+    const int filter_slot = spp_find_pf_filter(cl_addr);
+    if (filter_slot >= 0) {
+        const uint8_t state = spp_pf_filter_state[filter_slot];
+        if (state == SPP_PF_FILLED) {
+            // A FILLED prefetch only counts useful if this demand access hit in
+            // L1D. A miss means it was evicted or the partial-tag filter collided.
+            spp_resolve_filled_prefetch(cache_hit != 0);
+        }
+        // REQUESTED / REQUESTED_L2 means the demand raced or beat the prefetch;
+        // it is not an L1D-filled useful event. In all cases retire the tracker.
+        spp_pf_filter_state[filter_slot] = SPP_PF_INVALID;
+    }
+
+    const uint64_t ip_tag = ip & SPP_IP_TAG_MASK;
+    const uint64_t short_addr = cl_addr & SPP_LAST_ADDR_MASK;
+    bool new_entry = false;
+    const int index = spp_find_or_allocate_tracker(ip_tag, short_addr, new_entry);
     SPP_IP_TRACKER &tracker = spp_trackers[index];
 
-    if (is_new_entry)
+    if (new_entry)
         return;
 
-    int64_t stride = 0;
-    if (cl_addr >= tracker.last_cl_addr)
-        stride = static_cast<int64_t>(cl_addr - tracker.last_cl_addr);
-    else
-        stride = -static_cast<int64_t>(tracker.last_cl_addr - cl_addr);
+    spp_touch_tracker(index, false);
 
-    // Repeated accesses to the same line are not a useful stride observation.
-    if (stride == 0) {
-        spp_touch_tracker(index, false);
+    // Compute a signed stride modulo 2^16 so backward strides are represented
+    // compactly. This is exact for jumps smaller than 2^(LAST_ADDR_BITS-1) blocks.
+    int64_t stride = static_cast<int64_t>(
+        (short_addr - tracker.last_cl_addr) & SPP_LAST_ADDR_MASK);
+    if (stride >= (1LL << (SPP_LAST_ADDR_BITS - 1)))
+        stride -= (1LL << SPP_LAST_ADDR_BITS);
+    if (stride == 0)
         return;
-    }
+    stride = spp_clamp_stride(stride);
 
-    // Train the pattern table against the context preceding this new stride.
-    spp_train_pattern(tracker, stride);
+    // Train the uniform detector and the signature predictor on the same stream.
+    spp_train_stride(tracker.last_stride, tracker.confidence,
+                     stride, SPP_UNIFORM_MISS_PENALTY);
+    if (tracker.num_strides == SPP_SIG_LENGTH)
+        spp_train_pattern(tracker.signature, stride);
 
-    // Keep a stable, constant-stride detector. Four consecutive equal strides
-    // are required so the +2,+2,+2 run inside the assignment's example pattern
-    // is not mistaken for a stable uniform stream.
-    if (stride == tracker.last_stride) {
-        if (tracker.uniform_confidence < SPP_UNIFORM_CONFIDENCE_MAX)
-            tracker.uniform_confidence++;
-    } else {
-        tracker.uniform_confidence = 1;
-    }
+    tracker.signature = spp_update_signature(tracker.signature, stride);
+    if (tracker.num_strides < SPP_SIG_LENGTH)
+        tracker.num_strides++;
 
-    tracker.last_cl_addr = cl_addr;
-    tracker.last_stride = stride;
-    spp_append_tracker_history(tracker, stride);
+    int64_t pattern_stride = 0;
+    const bool pattern_confident =
+        (tracker.num_strides == SPP_SIG_LENGTH) &&
+        spp_predict(tracker.signature, pattern_stride);
+    const bool pattern_disagrees =
+        pattern_confident && (pattern_stride != tracker.last_stride);
+    const bool uniform_ok =
+        (tracker.confidence >= SPP_CONF_THRESHOLD) &&
+        (tracker.last_stride != SPP_STRIDE_FAR);
+    // Keep the degree stable for all predictions generated by this demand
+    // access even if resolving a filter collision updates controller feedback.
+    const uint8_t degree_for_access = spp_degree;
 
-    if (tracker.uniform_confidence >= SPP_UNIFORM_CONFIDENCE_THRESHOLD) {
-        // Uniform mode takes priority when its evidence is strong.
+    if (uniform_ok && !pattern_disagrees) {
+        // Uniform: prefetch cl+s, cl+2s, ... up to the degree chosen for this access.
         uint64_t simulated_cl_addr = cl_addr;
-        for (int degree = 1; degree <= SPP_PREFETCH_DEGREE; degree++) {
+        for (uint32_t i = 0; i < degree_for_access; i++) {
             uint64_t target_cl_addr = 0;
             if (!spp_add_stride(simulated_cl_addr, tracker.last_stride,
                                 target_cl_addr))
                 break;
-            if (!spp_issue_one_prefetch(this, ip, addr, target_cl_addr))
+            const uint64_t target_addr = target_cl_addr << LOG2_BLOCK_SIZE;
+            if ((target_addr >> LOG2_PAGE_SIZE) != (addr >> LOG2_PAGE_SIZE))
                 break;
-            spp_uniform_prefetches_issued++;
+            if (spp_issue(this, ip, addr, target_cl_addr, degree_for_access) && spp_roi_stats_started) {
+                spp_stat_uniform_pf++;
+                spp_uniform_prefetches_issued++;
+            }
             simulated_cl_addr = target_cl_addr;
         }
-    } else if (tracker.history_count >= SPP_PATTERN_HISTORY_LENGTH) {
-        // Non-uniform mode: walk the pattern table multiple steps ahead. Each
-        // predicted stride is appended to a temporary history before the next
-        // signature lookup, allowing degree > 1 for repeating stride patterns.
-        int64_t predicted_history[SPP_PATTERN_HISTORY_LENGTH];
-        for (int i = 0; i < SPP_PATTERN_HISTORY_LENGTH; i++)
-            predicted_history[i] = tracker.stride_history[i];
-        uint8_t predicted_history_count = SPP_PATTERN_HISTORY_LENGTH;
+    } else if (pattern_confident) {
+        // Non-uniform: predict strides step by step, updating a speculative
+        // signature so degree>1 follows the repeating pattern instead of
+        // repeatedly adding one fixed stride.
+        uint16_t speculative_signature = tracker.signature;
         uint64_t simulated_cl_addr = cl_addr;
-
-        for (int degree = 1; degree <= SPP_PREFETCH_DEGREE; degree++) {
-            const uint32_t signature = spp_compute_signature(
-                predicted_history, predicted_history_count);
-            int64_t predicted_stride = 0;
-            if (!spp_lookup_pattern(signature, predicted_stride))
+        for (uint32_t i = 0; i < degree_for_access; i++) {
+            int64_t next_stride = 0;
+            if (!spp_predict(speculative_signature, next_stride))
                 break;
-
-            spp_pattern_prediction_hits++;
             uint64_t target_cl_addr = 0;
-            if (!spp_add_stride(simulated_cl_addr, predicted_stride,
-                                target_cl_addr))
+            if (!spp_add_stride(simulated_cl_addr, next_stride, target_cl_addr))
                 break;
-            if (!spp_issue_one_prefetch(this, ip, addr, target_cl_addr))
+            const uint64_t target_addr = target_cl_addr << LOG2_BLOCK_SIZE;
+            if ((target_addr >> LOG2_PAGE_SIZE) != (addr >> LOG2_PAGE_SIZE))
                 break;
-
-            spp_pattern_prefetches_issued++;
+            if (spp_roi_stats_started)
+                spp_pattern_prediction_hits++;
+            if (spp_issue(this, ip, addr, target_cl_addr, degree_for_access) && spp_roi_stats_started) {
+                spp_stat_pattern_pf++;
+                spp_pattern_prefetches_issued++;
+            }
             simulated_cl_addr = target_cl_addr;
-            spp_append_history(predicted_history, predicted_history_count,
-                               predicted_stride);
+            speculative_signature = spp_update_signature(speculative_signature, next_stride);
         }
     }
 
-    spp_touch_tracker(index, false);
+    tracker.last_cl_addr = short_addr;
 }
 
 void CACHE::l1d_prefetcher_cache_fill(uint64_t v_addr, uint64_t addr,
-                                     uint32_t set, uint32_t way,
-                                     uint8_t prefetch, uint64_t v_evicted_addr,
-                                     uint64_t evicted_addr, uint32_t metadata_in)
+                                     uint32_t set, uint32_t way, uint8_t prefetch,
+                                     uint64_t v_evicted_addr, uint64_t evicted_addr,
+                                     uint32_t metadata_in)
 {
-    // Accuracy accounting will be added after confirming this version's exact
-    // usefulness semantics and stats. Stage 2 focuses on prediction/training.
-    (void)v_addr;
     (void)addr;
     (void)set;
     (void)way;
-    (void)prefetch;
-    (void)v_evicted_addr;
     (void)evicted_addr;
     (void)metadata_in;
+
+    if (warmup_complete[cpu] && !spp_roi_stats_started)
+        spp_reset_roi_stats();
+    if (!spp_roi_stats_started)
+        return;
+
+    // First resolve an evicted L1D line if it was a prefetched, filled line.
+    if (v_evicted_addr != 0) {
+        const uint64_t evicted_cl_addr = v_evicted_addr >> LOG2_BLOCK_SIZE;
+        const int evicted_slot = spp_find_pf_filter(evicted_cl_addr);
+        if (evicted_slot >= 0 && spp_pf_filter_state[evicted_slot] == SPP_PF_FILLED)
+            spp_invalidate_filter_slot(static_cast<uint32_t>(evicted_slot), true);
+    }
+
+    if (!prefetch)
+        return;
+
+    // Only count an L1D prefetch fill if it matches a request we sent with
+    // FILL_L1. Requests sent with FILL_L2 are deliberately excluded.
+    const uint64_t filled_cl_addr = v_addr >> LOG2_BLOCK_SIZE;
+    const int slot = spp_find_pf_filter(filled_cl_addr);
+    if (slot < 0 || spp_pf_filter_state[slot] != SPP_PF_REQUESTED)
+        return;
+
+    spp_pf_filter_state[slot] = SPP_PF_FILLED;
+    spp_stat_issued++;
 }
 
 void CACHE::l1d_prefetcher_final_stats()
 {
-    std::cout << "CPU " << cpu << " SPP stage 2 final stats" << std::endl;
+    // Account for filter entries that were filled but never used/resolved by
+    // program completion as not useful in the overall accuracy denominator.
+    // Do not use this final pass to alter the degree after the ROI is over.
+    if (spp_roi_stats_started) {
+        for (uint32_t i = 0; i < SPP_PF_FILTER_SIZE; i++) {
+            if (spp_pf_filter_state[i] == SPP_PF_FILLED) {
+                spp_pf_filter_state[i] = SPP_PF_INVALID;
+                // For the overall accuracy metric, issued already included the
+                // fill. The absent useful hit naturally leaves it not useful.
+            }
+        }
+    }
+
+    std::cout << "CPU " << cpu << " SPP Stage 3 final stats" << std::endl;
     std::cout << "IP tracker entries: " << SPP_IP_TRACKER_COUNT << std::endl;
-    std::cout << "Pattern table entries: " << SPP_PATTERN_TABLE_SIZE << std::endl;
-    std::cout << "Stride history length: " << SPP_PATTERN_HISTORY_LENGTH << std::endl;
-    std::cout << "Uniform prefetch degree: " << SPP_PREFETCH_DEGREE << std::endl;
-    std::cout << "Pattern training events: " << spp_pattern_training_events << std::endl;
-    std::cout << "Pattern prediction hits: " << spp_pattern_prediction_hits << std::endl;
-    std::cout << "Pattern prefetches issued: " << spp_pattern_prefetches_issued << std::endl;
-    std::cout << "Uniform prefetches issued: " << spp_uniform_prefetches_issued << std::endl;
+    std::cout << "Pattern table entries: " << SPP_PT_ENTRIES << std::endl;
+    std::cout << "Stride signature length: " << SPP_SIG_LENGTH << std::endl;
+    std::cout << "Prefetch filter entries: " << SPP_PF_FILTER_SIZE << std::endl;
+    std::cout << "Initial prefetch degree: " << SPP_INITIAL_DEGREE << std::endl;
+    std::cout << "Final prefetch degree: " << static_cast<unsigned>(spp_degree) << std::endl;
+    std::cout << "Minimum/maximum degree: " << SPP_MIN_DEGREE << " / " << SPP_MAX_DEGREE << std::endl;
+    std::cout << "Accuracy thresholds (decrease/increase): "
+              << SPP_ACC_DOWN << "% / " << SPP_ACC_UP << "%" << std::endl;
+    std::cout << "Controller window: " << SPP_ACC_WINDOW
+              << " resolved filled-L1D prefetch outcomes" << std::endl;
+
+    std::cout << "L1D prefetch requests accepted: " << spp_stat_requested << std::endl;
+    std::cout << "Tracked prefetches filled into L1D: " << spp_stat_issued << std::endl;
+    std::cout << "Useful tracked prefetches: " << spp_stat_useful << std::endl;
+    if (spp_stat_issued > 0) {
+        std::cout << "SPP L1D accuracy (useful / L1D fills): "
+                  << (100.0 * static_cast<double>(spp_stat_useful) /
+                      static_cast<double>(spp_stat_issued)) << "%" << std::endl;
+    } else {
+        std::cout << "SPP L1D accuracy (useful / L1D fills): N/A (no tracked L1D fills)" << std::endl;
+    }
+
+    std::cout << "Uniform prefetches accepted: " << spp_stat_uniform_pf << std::endl;
+    std::cout << "Pattern prefetches accepted: " << spp_stat_pattern_pf << std::endl;
+    std::cout << "Pattern training events (ROI): " << spp_pattern_training_events << std::endl;
+    std::cout << "Pattern prediction lookups/hits (ROI): " << spp_pattern_prediction_hits << std::endl;
+    std::cout << "Uniform prefetches generated (ROI): " << spp_uniform_prefetches_issued << std::endl;
+    std::cout << "Pattern prefetches generated (ROI): " << spp_pattern_prefetches_issued << std::endl;
+
+    std::cout << "Demand-load callbacks by degree (1..16):";
+    for (int d = 1; d <= SPP_MAX_DEGREE; d++)
+        std::cout << " d" << d << "=" << spp_stat_load_callbacks_by_degree[d];
+    std::cout << std::endl;
+
+    std::cout << "Accepted requests generated by degree (1..16):";
+    for (int d = 1; d <= SPP_MAX_DEGREE; d++)
+        std::cout << " d" << d << "=" << spp_stat_accepted_by_degree[d];
+    std::cout << std::endl;
+
+    std::cout << "Completed accuracy windows: " << spp_completed_windows << std::endl;
+    std::cout << "Windows below 40% / from 40% through 60% / above 60%: "
+              << spp_windows_below_down << " / " << spp_windows_between << " / "
+              << spp_windows_above_up << std::endl;
+    if (spp_completed_windows > 0) {
+        std::cout << "Mean/min/max completed-window accuracy: "
+                  << (spp_window_accuracy_sum / static_cast<double>(spp_completed_windows)) << "% / "
+                  << spp_min_window_accuracy << "% / " << spp_max_window_accuracy << "%" << std::endl;
+        std::cout << "Final completed-window accuracy: " << spp_last_window_accuracy << "%" << std::endl;
+    }
+
+    std::cout << "Windows selecting each degree:";
+    for (int d = 1; d <= SPP_MAX_DEGREE; d++)
+        std::cout << " d" << d << "=" << spp_stat_degree_windows[d];
+    std::cout << std::endl;
+    std::cout << "Actual degree adjustments: " << spp_stat_degree_adjustments << std::endl;
+
+    const uint64_t recorded_windows = (spp_completed_windows < SPP_MAX_RECORDED_WINDOWS)
+        ? spp_completed_windows : SPP_MAX_RECORDED_WINDOWS;
+    const uint64_t history_start = (recorded_windows > 10) ? recorded_windows - 10 : 0;
+    std::cout << "Last accuracy windows (oldest -> newest; accuracy% => resulting degree):" << std::endl;
+    for (uint64_t i = history_start; i < recorded_windows; i++) {
+        std::cout << "  window " << (i + 1) << ": " << spp_window_accuracy_history[i]
+                  << "% => degree " << static_cast<unsigned>(spp_window_degree_history[i]) << std::endl;
+    }
 }
